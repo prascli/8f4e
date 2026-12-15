@@ -1,5 +1,6 @@
 import { parseProjectSource } from '@8f4e/compiler';
 import { createPluginTestHarness } from '@8f4e/editor-plugin-testing';
+import { compileCurrentProject } from '@8f4e/editor-plugin-testing/compile';
 import { describe, expect, it, onTestFinished } from 'vitest';
 import { removeMemoryConnectionsPlugin } from './index';
 
@@ -111,5 +112,34 @@ describe('remove memory connections plugin', () => {
 		first.disposePlugin();
 		second.events.dispatch('removeConnections', { codeBlock: second.block });
 		expect(second.block.code[1]).toBe('float value');
+	});
+
+	it('compiles the project before and after removing a continuation default through the menu', async () => {
+		const test = setup([
+			'module source',
+			'float output 1',
+			'moduleEnd',
+			'module target',
+			'float value',
+			'- &source:output',
+			'moduleEnd',
+		]);
+		await compileCurrentProject(test.state);
+		await test.openMenu();
+		const index = test.state.contextMenu.items.findIndex(item => item.action === 'removeConnections');
+		expect(index).toBeGreaterThanOrEqual(0);
+		expect(test.state.contextMenu.items[index]).toMatchObject({
+			title: 'Remove connections',
+			payload: { codeBlock: test.block },
+		});
+		test.events.dispatch('activateContextMenuItem', {
+			index,
+			x: test.block.x + 8,
+			y: test.block.y + 8,
+		});
+		expect(test.block.code).toEqual(['module target', 'float value', 'moduleEnd']);
+		await expect(compileCurrentProject(test.state)).resolves.toBeDefined();
+		await test.openMenu();
+		expect(test.state.contextMenu.items).toContainEqual({ title: 'Remove connections', disabled: true });
 	});
 });

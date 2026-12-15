@@ -5,7 +5,7 @@ import {
 	isArrayMemoryDeclarationLine,
 	isScalarMemoryDeclarationLine,
 } from '@8f4e/language-spec';
-import { parseInstructionTokens, parseLine } from '@8f4e/tokenizer';
+import { parseInstructionTokens, parseLine, prepareSourceLines } from '@8f4e/tokenizer';
 
 function parseSourceLine(line: string, lineNumber: number): CompilerASTLine | undefined {
 	const result = parseLine(line, lineNumber);
@@ -69,51 +69,117 @@ function isIntermodularMemorySourceArgument(argument: CompilerASTLine['arguments
 	);
 }
 
-function removeIntermodularMemoryConnectionsFromLine(line: string, lineNumber: number): string | undefined {
-	const parsedLine = parseSourceLine(line, lineNumber);
-	if (!parsedLine) {
-		return undefined;
-	}
-
-	const defaultArgumentStartIndex = getMemoryDefaultArgumentStartIndex(parsedLine);
-	if (defaultArgumentStartIndex === undefined) {
-		return undefined;
-	}
-
-	const removedTokenIndexes = new Set<number>();
-	for (let argumentIndex = defaultArgumentStartIndex; argumentIndex < parsedLine.arguments.length; argumentIndex++) {
-		if (isIntermodularMemorySourceArgument(parsedLine.arguments[argumentIndex])) {
-			removedTokenIndexes.add(argumentIndex + 1);
-		}
-	}
-
-	if (removedTokenIndexes.size === 0) {
-		return undefined;
-	}
-
+function removeTokenIndexesFromLine(
+	line: string,
+	tokens: readonly string[],
+	removedTokenIndexes: ReadonlySet<number>
+): string | undefined {
 	const { body, comment } = splitComment(line);
 	const leadingWhitespace = body.match(/^\s*/)?.[0] ?? '';
-	const tokens = parseInstructionTokens(body, lineNumber);
-	if (!tokens.ok) return undefined;
-	const keptTokens = tokens.value.filter((_token, tokenIndex) => !removedTokenIndexes.has(tokenIndex));
+	const keptTokens = tokens.filter((_token, tokenIndex) => !removedTokenIndexes.has(tokenIndex));
+	const isBareContinuation = keptTokens.length === 1 && keptTokens[0] === '-';
+
+	if (keptTokens.length === 0 || isBareContinuation) {
+		return comment !== undefined ? `${leadingWhitespace};${comment}` : undefined;
+	}
+
 	const updatedLine = `${leadingWhitespace}${keptTokens.join(' ')}`;
 
 	return comment !== undefined ? `${updatedLine} ;${comment}` : updatedLine;
 }
 
 export function removeIntermodularMemoryConnectionsFromCode(code: readonly string[]): string[] | undefined {
-	let didUpdate = false;
-	const updatedCode = code.map((line, index) => {
-		const updatedLine = removeIntermodularMemoryConnectionsFromLine(line, index + 1);
-		if (updatedLine === undefined) {
-			return line;
+	const prepared = prepareSourceLines(code);
+	const physicalLineIndexesByOwner = new Map<number, number[]>();
+
+	for (let lineIndex = 0; lineIndex < code.length; lineIndex++) {
+		const ownerIndex = prepared.instructionLineBySourceLine[lineIndex];
+		if (ownerIndex === undefined) continue;
+
+		const indexes = physicalLineIndexesByOwner.get(ownerIndex);
+		if (indexes) {
+			indexes.push(lineIndex);
+		} else {
+			physicalLineIndexesByOwner.set(ownerIndex, [lineIndex]);
 		}
+	}
 
-		didUpdate = true;
-		return updatedLine;
-	});
+	const editedLines = new Map<number, string>();
+	const removedLines = new Set<number>();
 
-	return didUpdate ? updatedCode : undefined;
+	for (const sourceLine of prepared.lines) {
+		const ownerIndex = sourceLine.lineNumber;
+		const parsedLine = parseSourceLine(sourceLine.line, ownerIndex + 1);
+		if (!parsedLine) continue;
+
+		const defaultArgumentStartIndex = getMemoryDefaultArgumentStartIndex(parsedLine);
+		if (defaultArgumentStartIndex === undefined) continue;
+
+		const removedArgumentIndexes = new Set<number>();
+		for (let argumentIndex = defaultArgumentStartIndex; argumentIndex < parsedLine.arguments.length; argumentIndex++) {
+			if (isIntermodularMemorySourceArgument(parsedLine.arguments[argumentIndex])) {
+				removedArgumentIndexes.add(argumentIndex);
+			}
+		}
+		if (removedArgumentIndexes.size === 0) continue;
+
+		const physicalLineIndexes = physicalLineIndexesByOwner.get(ownerIndex);
+		if (!physicalLineIndexes) continue;
+
+		const tokensByLine: Array<{ lineIndex: number; tokens: string[] }> = [];
+		let parseFailed = false;
+		for (const lineIndex of physicalLineIndexes) {
+			const tokens = parseInstructionTokens(code[lineIndex], lineIndex + 1);
+			if (!tokens.ok) {
+				parseFailed = true;
+				break;
+			}
+			tokensByLine.push({ lineIndex, tokens: tokens.value });
+		}
+		if (parseFailed) continue;
+
+		const totalArguments = tokensByLine.reduce((count, entry) => count + Math.max(entry.tokens.length - 1, 0), 0);
+		if (totalArguments !== parsedLine.arguments.length) continue;
+
+		const localEdits: Array<{ lineIndex: number; line: string | undefined }> = [];
+		let argumentOffset = 0;
+		for (const entry of tokensByLine) {
+			const argumentCount = Math.max(entry.tokens.length - 1, 0);
+			const removedTokenIndexes = new Set<number>();
+			for (let localArgumentIndex = 0; localArgumentIndex < argumentCount; localArgumentIndex++) {
+				if (removedArgumentIndexes.has(argumentOffset + localArgumentIndex)) {
+					removedTokenIndexes.add(localArgumentIndex + 1);
+				}
+			}
+			argumentOffset += argumentCount;
+
+			if (removedTokenIndexes.size === 0) continue;
+			localEdits.push({
+				lineIndex: entry.lineIndex,
+				line: removeTokenIndexesFromLine(code[entry.lineIndex], entry.tokens, removedTokenIndexes),
+			});
+		}
+		if (localEdits.length === 0) continue;
+
+		for (const edit of localEdits) {
+			if (edit.line === undefined) {
+				removedLines.add(edit.lineIndex);
+				editedLines.delete(edit.lineIndex);
+			} else {
+				editedLines.set(edit.lineIndex, edit.line);
+			}
+		}
+	}
+
+	if (editedLines.size === 0 && removedLines.size === 0) return undefined;
+
+	const updatedCode: string[] = [];
+	for (let lineIndex = 0; lineIndex < code.length; lineIndex++) {
+		if (removedLines.has(lineIndex)) continue;
+		updatedCode.push(editedLines.get(lineIndex) ?? code[lineIndex]);
+	}
+
+	return updatedCode;
 }
 
 export function hasIntermodularMemoryConnections(code: readonly string[]): boolean {

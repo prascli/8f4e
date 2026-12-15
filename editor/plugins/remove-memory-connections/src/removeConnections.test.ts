@@ -76,4 +76,39 @@ describe('remove intermodular memory connections from code', () => {
 
 		expect(result).toEqual(['module synth', 'int size', 'moduleEnd']);
 	});
+
+	it('removes an intermodular scalar default from an argument-continuation line', () => {
+		const code = ['module target', 'float value', '- &source:output', 'moduleEnd'];
+
+		expect(hasIntermodularMemoryConnections(code)).toBe(true);
+		expect(removeIntermodularMemoryConnectionsFromCode(code)).toEqual(['module target', 'float value', 'moduleEnd']);
+	});
+
+	it('preserves comments and unrelated defaults across continuation lines', () => {
+		const result = removeIntermodularMemoryConnectionsFromCode([
+			'module synth',
+			'int[] buffer ; declaration comment',
+			'; between lines',
+			'- 4 ; size comment',
+			'- &source:head &tail ; keep tail',
+			'float value ; value comment',
+			'- 1',
+			'- &source:output ; removed default',
+			'- 2',
+			'moduleEnd',
+		]);
+
+		expect(result).toEqual([
+			'module synth',
+			'int[] buffer ; declaration comment',
+			'; between lines',
+			'- 4 ; size comment',
+			'- &tail ; keep tail',
+			'float value ; value comment',
+			'- 1',
+			'; removed default',
+			'- 2',
+			'moduleEnd',
+		]);
+	});
 });
